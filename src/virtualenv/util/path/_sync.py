@@ -1,7 +1,8 @@
 import logging
 import os
 import shutil
-from stat import S_IWUSR
+from pathlib import Path
+from stat import S_IWUSR, S_IXGRP, S_IXOTH, S_IXUSR
 
 
 def ensure_dir(path):
@@ -13,9 +14,9 @@ def ensure_dir(path):
 def ensure_safe_to_do(src, dest):
     if src == dest:
         raise ValueError(f"source and destination is the same {src}")
-    if not dest.exists():
+    if not dest.is_symlink() and not dest.exists():
         return
-    if dest.is_dir() and not dest.is_symlink():
+    if not dest.is_symlink() and dest.is_dir():
         logging.debug("remove directory %s", dest)
         safe_delete(dest)
     else:
@@ -30,22 +31,29 @@ def symlink(src, dest):
 
 
 def copy(src, dest):
-    ensure_safe_to_do(src, dest)
-    is_dir = src.is_dir()
-    method = copytree if is_dir else shutil.copy
     logging.debug("copy %s", _Debug(src, dest))
-    method(str(src), str(dest))
+    if src.is_dir():
+        ensure_safe_to_do(src, dest)
+        copytree(str(src), str(dest))
+    else:
+        _copy_file(src, dest)
 
 
 def copytree(src, dest):
     for root, _, files in os.walk(src):
-        dest_dir = os.path.join(dest, os.path.relpath(root, src))
-        if not os.path.isdir(dest_dir):
-            os.makedirs(dest_dir)
+        dest_dir = Path(dest) / os.path.relpath(root, src)
+        dest_dir.mkdir(parents=True, exist_ok=True)
         for name in files:
-            src_f = os.path.join(root, name)
-            dest_f = os.path.join(dest_dir, name)
-            shutil.copy(src_f, dest_f)
+            _copy_file(Path(root) / name, dest_dir / name)
+
+
+def _copy_file(src, dest):
+    ensure_safe_to_do(src, dest)
+    mode = 0o755 if src.stat().st_mode & (S_IXUSR | S_IXGRP | S_IXOTH) else 0o644
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | (os.O_BINARY if os.name == "nt" else 0)
+    # Creation applies the current umask without changing the process-wide setting.
+    with src.open("rb") as source, os.fdopen(os.open(str(dest), flags, mode), "wb") as target:
+        shutil.copyfileobj(source, target, length=1024 * 1024)
 
 
 def safe_delete(dest):

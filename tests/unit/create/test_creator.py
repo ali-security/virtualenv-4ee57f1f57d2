@@ -22,11 +22,12 @@ import pytest
 from virtualenv.__main__ import run, run_with_catch
 from virtualenv.create.creator import DEBUG_SCRIPT, Creator, get_env_debug_info
 from virtualenv.create.pyenv_cfg import PyEnvCfg
+from virtualenv.create.via_global_ref.builtin.cpython.common import is_mac_os_framework
 from virtualenv.create.via_global_ref.builtin.cpython.cpython2 import CPython2PosixBase
 from virtualenv.create.via_global_ref.builtin.cpython.cpython3 import CPython3Posix
 from virtualenv.create.via_global_ref.builtin.python2.python2 import Python2
 from virtualenv.discovery.py_info import PythonInfo
-from virtualenv.info import IS_PYPY, IS_WIN, fs_is_case_sensitive
+from virtualenv.info import IS_PYPY, IS_WIN, fs_is_case_sensitive, fs_supports_symlink
 from virtualenv.run import cli_run, session_via_cli
 
 CURRENT = PythonInfo.current_system()
@@ -390,6 +391,34 @@ def test_home_path_is_exe_parent(tmp_path, creator):
         )
 
     assert any(os.path.exists(os.path.join(cfg["home"], exe)) for exe in exes)
+
+
+@pytest.mark.skipif(IS_WIN or not fs_supports_symlink(), reason="requires POSIX interpreter aliases")
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(
+            "--copies",
+            id="copy",
+            marks=pytest.mark.skipif(
+                is_mac_os_framework(CURRENT) or (CURRENT.platform == "darwin" and "python@" in CURRENT.system_prefix),
+                reason="Homebrew and framework builds require symlinks",
+            ),
+        ),
+        pytest.param("--symlinks", id="symlink"),
+    ],
+)
+def test_recreate_environment_with_dangling_alias(tmp_path, mode):
+    destination = tmp_path / "venv"
+    cli_run([str(destination), "--creator", "builtin", "--no-seed", "--symlinks"])
+    alias = destination / "bin" / f"python{sys.version_info.major}"
+    alias.unlink()
+    outside = tmp_path / "removed-python"
+    alias.symlink_to(outside)
+
+    cli_run([str(destination), "--creator", "builtin", "--no-seed", mode])
+
+    assert (alias.is_symlink(), alias.is_file(), outside.exists()) == (mode == "--symlinks", True, False)
 
 
 @pytest.mark.slow

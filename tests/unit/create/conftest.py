@@ -75,12 +75,24 @@ def old_virtualenv(tmp_path_factory, session_app_data):
                 "--no-wheel",
             ]
             process = Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            _, __ = process.communicate()
-            assert not process.returncode
+            out, err = process.communicate()
+            if process.returncode:
+                lines = (err or out).decode(errors="replace").replace(str(old_virtualenv_at), "<dest>").splitlines()
+                return RuntimeError(
+                    f"the bundled legacy virtualenv 16.7.9 does not support {CURRENT.implementation} "
+                    f"{'.'.join(str(i) for i in CURRENT.version_info[:2])} (exit {process.returncode}): "
+                    f"{' | '.join(line.strip() for line in lines[-2:])}",
+                )
             if result.creator.interpreter.implementation == "PyPy" and IS_WIN:
                 # old virtualenv creates pypy paths wrong on windows, so have to hardcode it
                 return str(old_virtualenv_at / "bin" / "pypy.exe")
-            exe_path = CURRENT.discover_exe(session_app_data, prefix=str(old_virtualenv_at)).original_executable
+            try:
+                exe_path = CURRENT.discover_exe(session_app_data, prefix=str(old_virtualenv_at)).original_executable
+            except RuntimeError:
+                return RuntimeError(
+                    f"the environment legacy virtualenv 16.7.9 created for {CURRENT.implementation} "
+                    f"{'.'.join(str(i) for i in CURRENT.version_info[:2])} holds no interpreter virtualenv can discover",
+                )
             return exe_path
         except Exception as exception:
             return RuntimeError(f"failed to create old virtualenv {exception}")

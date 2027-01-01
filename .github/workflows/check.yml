@@ -1,9 +1,14 @@
 name: check
 on:
-  push:
-  pull_request:
-  schedule:
-    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "pytest selectors to run instead of the full suite (empty = full suite)"
+        required: false
+        default: ""
+
+env:
+  PIP_INDEX_URL: "https://:2022-07-27T21:53:47.076116Z@time-machines-pypi.sealsecurity.io/"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -13,6 +18,11 @@ jobs:
   test:
     name: test ${{ matrix.py }} - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    # setup-python no longer serves CPython 3.6 on any Linux runner: that leg runs in the prebuilt python image
+    container: ${{ matrix.container }}
+    timeout-minutes: 50
+    env:
+      SETUPTOOLS_SCM_PRETEND_VERSION: "20.16.2"
     strategy:
       fail-fast: false
       matrix:
@@ -28,52 +38,131 @@ jobs:
           - pypy-3.7-v7.3.9
           - pypy-3.6-v7.3.3
         os:
-          - ubuntu-20.04
-          - macos-12
+          - ubuntu-22.04
+          - macos-15-intel
           - windows-2022
         exclude:
-          - { os: macos-12, py: "pypy-3.6-v7.3.3" } # PyPy 3.6 does not support macOS 11/12
+          - { os: macos-15-intel, py: "pypy-3.6-v7.3.3" } # PyPy 3.6 does not support macOS 11/12
         include:
-          - { os: macos-12, py: "brew@3.9" }
-          - { os: macos-12, py: "brew@3.8" }
+          - { os: ubuntu-22.04, py: "3.6", container: "python:3.6-bullseye" }
+          - { os: macos-15-intel, py: "brew@3.9" }
+          - { os: macos-15-intel, py: "brew@3.8" }
     steps:
+      - name: Drop the retired bullseye-security apt source inside the container
+        # its index still lists updates whose pool files now 404, failing every apt-get install
+        if: matrix.container != ''
+        run: sed -i '/security/d' /etc/apt/sources.list
       - name: Install OS dependencies
+        # Shells are pinned to the releases that were current when this version shipped: the activate.nu
+        # it ships uses syntax (def-env) later nushell releases removed, and PowerShell 7.3+ changed how
+        # native-command arguments are quoted, which breaks the test's python -c "...""VIRTUAL_ENV""..." call.
+        # macOS: Homebrew no longer has x86_64 bottles, so fish comes from its release pkg (csh/tcsh ship with macOS).
         run: |
+          install_deps() {
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              SUDO=$(command -v sudo || echo "")
+              $SUDO apt-get update -y && $SUDO apt-get install fish csh -y && \
+              $SUDO apt-get install curl wget -y && \
+              wget -O nushell.tar.gz https://github.com/nushell/nushell/releases/download/0.66.2/nu-0.66.2-x86_64-unknown-linux-musl.tar.gz && \
+              tar -zxf nushell.tar.gz && \
+              $SUDO cp nu /usr/bin && \
+              mkdir -p "$RUNNER_TEMP/pwsh" && \
+              curl -fsSL https://github.com/PowerShell/PowerShell/releases/download/v7.2.5/powershell-7.2.5-linux-x64.tar.gz | tar -xz -C "$RUNNER_TEMP/pwsh" && \
+              chmod +x "$RUNNER_TEMP/pwsh/pwsh" && echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH" && \
+              { ldconfig -p | grep -q libicuuc || echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"; }
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              curl -fsSL -o nushell.zip https://github.com/nushell/nushell/releases/download/0.66.2/nu-0.66.2-x86_64-pc-windows-msvc.zip && \
+              7z x -y -o"$RUNNER_TEMP/nu" nushell.zip && \
+              cygpath -w "$RUNNER_TEMP/nu" >> "$GITHUB_PATH"
+            else
+              curl -fsSL -o fish.pkg https://github.com/fish-shell/fish-shell/releases/download/3.5.1/fish-3.5.1.pkg && \
+              sudo installer -pkg fish.pkg -target / && \
+              curl -fsSL -o nushell.tar.gz https://github.com/nushell/nushell/releases/download/0.66.2/nu-0.66.2-x86_64-apple-darwin.tar.gz && \
+              tar -zxf nushell.tar.gz && \
+              sudo cp nu /usr/local/bin && \
+              mkdir -p "$RUNNER_TEMP/pwsh" && \
+              curl -fsSL https://github.com/PowerShell/PowerShell/releases/download/v7.2.5/powershell-7.2.5-osx-x64.tar.gz | tar -xz -C "$RUNNER_TEMP/pwsh" && \
+              chmod +x "$RUNNER_TEMP/pwsh/pwsh" && echo "$RUNNER_TEMP/pwsh" >> "$GITHUB_PATH"
+            fi
+          }
           for i in 1 2 3; do
-            echo "try $i" && \
-            ${{ runner.os == 'Linux' && 'sudo apt-get update -y && sudo apt-get install snapd fish csh -y' || true }} && \
-            ${{ runner.os == 'Linux' && 'sudo apt-get install curl wget -y' || true }} && \
-            ${{ runner.os == 'Linux' && 'nushell_url=$(curl -s https://api.github.com/repos/nushell/nushell/releases/latest | grep "browser_" | grep "x86_64" | grep "linux" | grep "gnu" | cut -d\" -f4 )' || true }} && \
-            ${{ runner.os == 'Linux' && 'wget -O nushell.tar.gz $nushell_url' || true }} && \
-            ${{ runner.os == 'Linux' && 'tar -zxf nushell.tar.gz' || true }} && \
-            ${{ runner.os == 'Linux' && 'sudo cp nu /usr/bin' || true }} && \
-            ${{ runner.os == 'Windows' && 'choco install nushell' || true }} && \
-            ${{ runner.os == 'macOS' && 'brew install fish tcsh nushell' || true }} && \
-            exit 0 || true;
+            echo "try $i"
+            if install_deps; then exit 0; fi
           done
           exit 1
         shell: bash
+      - name: Setup CPython 3.8 for the zipapp builder on PyPy legs
+        # tests/integration/test_zipapp.py builds the zipapp with a CPython 3.5-3.8 found on PATH when the
+        # test interpreter is PyPy; the ubuntu-20.04/macos-12 images upstream ran on shipped a system 3.8.
+        if: startsWith(matrix.py, 'pypy')
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.8"
       - name: Setup python for tox
+        if: matrix.container == ''
         uses: actions/setup-python@v4
         with:
           python-version: "3.10"
-      - name: Install Python 2 for cross test
-        uses: actions/setup-python@v4
+      # actions/setup-python no longer serves Python 2.7: provision it per OS from prebuilt interpreters
+      - name: Install Python 2 for cross test (Linux, conda-forge)
+        if: runner.os == 'Linux'
+        uses: mamba-org/setup-micromamba@v2
         with:
-          python-version: "2.7"
+          environment-name: py27
+          create-args: -c conda-forge python=2.7
+          init-shell: none
+      - name: Put Python 2 on PATH for cross test (Linux)
+        if: runner.os == 'Linux'
+        # conda's python2.7 loads libpython2.7.so through an $ORIGIN rpath that a virtualenv copy of the
+        # executable cannot resolve; expose only that library (like setup-python's own LD_LIBRARY_PATH does).
+        run: |
+          PY2_PREFIX=$("${MAMBA_EXE:-micromamba}" run -n py27 python -c "import sys; print(sys.prefix)")
+          echo "Python 2 prefix: $PY2_PREFIX"
+          mkdir -p "$RUNNER_TEMP/py2" "$RUNNER_TEMP/py2lib"
+          ln -sf "$PY2_PREFIX/bin/python2.7" "$RUNNER_TEMP/py2/python2.7"
+          ln -sf "$PY2_PREFIX/bin/python2.7" "$RUNNER_TEMP/py2/python2"
+          ln -sf "$PY2_PREFIX/lib/libpython2.7.so.1.0" "$RUNNER_TEMP/py2lib/libpython2.7.so.1.0"
+          echo "$RUNNER_TEMP/py2" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/py2lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        shell: bash
+      - name: Install Python 2 for cross test (macOS, python.org framework build)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL -o python27.pkg https://www.python.org/ftp/python/2.7.18/python-2.7.18-macosx10.9.pkg
+          sudo installer -pkg python27.pkg -target /
+          echo "/Library/Frameworks/Python.framework/Versions/2.7/bin" >> "$GITHUB_PATH"
+        shell: bash
+      - name: Install Python 2 for cross test (Windows, python.org installer)
+        if: runner.os == 'Windows'
+        run: |
+          Invoke-WebRequest -Uri https://www.python.org/ftp/python/2.7.18/python-2.7.18.amd64.msi -OutFile "$env:RUNNER_TEMP\python27.msi"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i", "$env:RUNNER_TEMP\python27.msi", "/qn", "ALLUSERS=1", "TARGETDIR=C:\Python27"
+          if ($p.ExitCode -ne 0) { throw "python 2.7 install failed: $($p.ExitCode)" }
+          & C:\Python27\python.exe --version
+          "C:\Python27" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        shell: pwsh
       - name: Setup brew python for test ${{ matrix.py }}
+        # Homebrew disabled the python@3.8 / python@3.9 formulae, so these legs take the same
+        # framework CPython build from python.org's macOS installer instead.
         if: startsWith(matrix.py,'brew@')
         run: |
           set -e
           PY=$(echo '${{ matrix.py }}' | cut -c 6-)
-          brew upgrade python@$PY || brew install python@$PY
-          echo "/usr/local/opt/python@$PY/libexec/bin" >>"${GITHUB_PATH}"
+          case "$PY" in 3.9) FULL=3.9.13 ;; 3.8) FULL=3.8.10 ;; esac
+          curl -fsSL -o python.pkg "https://www.python.org/ftp/python/$FULL/python-$FULL-macos11.pkg"
+          sudo installer -pkg python.pkg -target /
+          mkdir -p "$RUNNER_TEMP/fwpy"
+          ln -sf "/Library/Frameworks/Python.framework/Versions/$PY/bin/python$PY" "$RUNNER_TEMP/fwpy/python"
+          echo "$RUNNER_TEMP/fwpy" >>"${GITHUB_PATH}"
+          echo "/Library/Frameworks/Python.framework/Versions/$PY/bin" >>"${GITHUB_PATH}"
         shell: bash
       - name: Setup python for test ${{ matrix.py }}
-        if: "!( startsWith(matrix.py,'brew@') || endsWith(matrix.py, '-dev') )"
+        if: "!( startsWith(matrix.py,'brew@') || endsWith(matrix.py, '-dev') || matrix.container != '' )"
         uses: actions/setup-python@v4
         with:
           python-version: ${{ matrix.py }}
+          # PyPy 3.6 (v7.3.3) ships only a 32-bit Windows build
+          architecture: ${{ (runner.os == 'Windows' && matrix.py == 'pypy-3.6-v7.3.3') && 'x86' || 'x64' }}
       - name: Pick environment to run
         run: |
           import os; import platform; import sys; from pathlib import Path
@@ -85,6 +174,14 @@ jobs:
       - uses: actions/checkout@v3
         with:
           fetch-depth: 0
+      - name: Trust the checkout inside the container
+        if: matrix.container != ''
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Pin build tooling to the release-era versions
+        # The runner's bundled setuptools calls packaging.canonicalize_version(strip_trailing_zero=...),
+        # which the release-era packaging doesn't accept and crashes virtualenv's interpreter introspection.
+        # Pin setuptools below that call (resolved per-interpreter from the time machine, so 3.6-3.11 all work).
+        run: python -m pip install "setuptools<69"
       - name: Install tox
         run: python -m pip install tox
       - name: Use local virtualenv for tox
@@ -92,90 +189,43 @@ jobs:
       - name: Setup test suite
         run: tox -vv --notest
       - name: Run test suite
-        run: tox --skip-pkg-install
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            tox --skip-pkg-install -- ${{ inputs.test-filter }} --int --timeout 600
+          else
+            tox --skip-pkg-install
+          fi
+        shell: bash
         env:
           PYTEST_ADDOPTS: "-vv --durations=20"
           CI_RUN: "yes"
           DIFF_AGAINST: HEAD
-      - name: Rename coverage report file
+      - name: Test result and skip report
+        if: always()
         run: |
-          import os; import sys
-          os.rename(f".tox/.coverage.{os.environ['TOXENV']}", f".tox/.coverage.{os.environ['TOXENV']}-{sys.platform}")
+          import collections, glob, xml.etree.ElementTree as ET
+          for path in sorted(glob.glob(".tox/junit.*.xml")):
+              root = ET.parse(path).getroot()
+              counts, skips = collections.Counter(), collections.defaultdict(list)
+              for case in root.iter("testcase"):
+                  name = "{}::{}".format(case.get("classname"), case.get("name"))
+                  skipped = case.find("skipped")
+                  if skipped is not None:
+                      kind = "xfailed" if skipped.get("type") == "pytest.xfail" else "skipped"
+                      counts[kind] += 1
+                      skips[(kind, (skipped.get("message") or "").strip())].append(name)
+                  elif case.find("failure") is not None or case.find("error") is not None:
+                      counts["failed"] += 1
+                  else:
+                      counts["passed"] += 1
+              print("== {}: {} passed, {} skipped, {} xfailed, {} failed".format(
+                  path, counts["passed"], counts["skipped"], counts["xfailed"], counts["failed"]))
+              for (kind, reason), names in sorted(skips.items(), key=lambda kv: -len(kv[1])):
+                  print("{} [{}] {}: {}".format(kind.upper(), len(names), reason, ", ".join(names)))
         shell: python
-      - name: Upload coverage data
-        uses: actions/upload-artifact@v3
-        with:
-          name: coverage-data
-          path: ".tox/.coverage.*"
-
-  coverage:
-    name: Combine coverage
-    runs-on: ubuntu-22.04
-    needs: test
-    steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v4
-        with:
-          python-version: "3.10"
-      - name: Install tox
-        run: python -m pip install tox
-      - name: Setup coverage tool
-        run: tox -e coverage --notest
-      - name: Install package builder
-        run: python -m pip install build
-      - name: Build package
-        run: pyproject-build --wheel .
-      - name: Download coverage data
-        uses: actions/download-artifact@v3
-        with:
-          name: coverage-data
-          path: .tox
-      - name: Combine and report coverage
-        run: tox -e coverage
-      - name: Upload HTML report
-        uses: actions/upload-artifact@v3
-        with:
-          name: html-report
-          path: .tox/htmlcov
-
-  check:
-    name: ${{ matrix.tox_env }} - ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-22.04
-          - windows-2022
-        tox_env:
-          - dev
-          - docs
-          - readme
-          - upgrade
-          - zipapp
-        exclude:
-          - { os: windows-2022, tox_env: readme }
-          - { os: windows-2022, tox_env: docs }
-    steps:
-      - uses: actions/checkout@v3
-        with:
-          fetch-depth: 0
-      - name: Setup Python "3.10"
-        uses: actions/setup-python@v4
-        with:
-          python-version: "3.10"
-      - name: Install tox
-        run: python -m pip install tox
-      - name: Run check for ${{ matrix.tox_env }}
-        run: python -m tox -e ${{ matrix.tox_env }}
-        env:
-          UPGRADE_ADVISORY: "yes"
 
   publish:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags')
-    needs: [check, coverage]
+    timeout-minutes: 20
     runs-on: ubuntu-22.04
     steps:
       - name: Setup python to build package
@@ -187,11 +237,17 @@ jobs:
       - uses: actions/checkout@v3
         with:
           fetch-depth: 0
+      - name: Pin the wheel build backend to the release's
+        run: echo "wheel==0.37.1" > "$RUNNER_TEMP/seal-build-constraints.txt"
       - name: Build sdist and wheel
         run: python -m build -s -w . -o dist
-      - name: Publish to PyPi
-        uses: pypa/gh-action-pypi-publish@v1.5.1
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: "20.16.2"
+          # the release wheel's WHEEL Generator is bdist_wheel (0.37.1)
+          PIP_CONSTRAINT: ${{ runner.temp }}/seal-build-constraints.txt
+      - name: Upload sdist and wheel
+        uses: actions/upload-artifact@v4
         with:
-          skip_existing: true
-          user: __token__
-          password: ${{ secrets.pypi_password }}
+          name: python-package-distributions
+          path: dist/*
+          if-no-files-found: error

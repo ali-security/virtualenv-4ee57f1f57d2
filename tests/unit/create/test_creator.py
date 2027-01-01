@@ -94,6 +94,42 @@ def system(session_app_data):
 
 
 CURRENT_CREATORS = list(i for i in CURRENT.creators().key_to_class.keys() if i != "builtin")
+
+
+@pytest.mark.skipif("venv" not in CURRENT_CREATORS, reason="stdlib venv is unavailable")
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        pytest.param(char, id=name)
+        for name, char in (
+            ("newline", "\n"),
+            ("return", "\r"),
+            ("vertical-tab", "\v"),
+            ("form-feed", "\f"),
+            ("file-separator", "\x1c"),
+            ("group-separator", "\x1d"),
+            ("record-separator", "\x1e"),
+            ("next-line", "\x85"),
+            ("line-separator", "\u2028"),
+            ("paragraph-separator", "\u2029"),
+        )
+    ],
+)
+def test_venv_creator_rejects_line_boundary(tmp_path, capsys, boundary):
+    destination = tmp_path / f"project{boundary}name"
+    with pytest.raises(SystemExit) as context:
+        cli_run([str(destination), "--creator", "venv", "--no-seed"])
+    assert context.value.code == 2
+    assert "must not contain a line boundary" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif("venv" not in CURRENT_CREATORS, reason="stdlib venv is unavailable")
+def test_venv_creator_accepts_plain_destination(tmp_path):
+    session = cli_run([str(tmp_path / "environment"), "--creator", "venv", "--no-seed"])
+    assert (session.creator.dest / "pyvenv.cfg").is_file()
+
+
 CREATE_METHODS = []
 for k, v in CURRENT.creators().key_to_meta.items():
     if k in CURRENT_CREATORS:
@@ -254,6 +290,22 @@ def test_create_vcs_ignore_exists_override(tmp_path):
     assert git_ignore.read_text() == "magic"
 
 
+@pytest.mark.skipif(not CURRENT.has_venv, reason="requires venv")
+@pytest.mark.parametrize("global_packages", [pytest.param(False, id="isolated"), pytest.param(True, id="global")])
+def test_venv_configuration_uses_selected_options(tmp_path, global_packages):
+    args = [str(tmp_path / "env"), "--creator", "venv", "--no-seed"]
+    if global_packages:
+        args.append("--system-site-packages")
+    session = cli_run(args)
+    session.creator.pyenv_cfg.path.write_text("vendor-marker = unused\n", encoding="utf-8")
+    session.creator.set_pyenv_cfg()
+    expected = {
+        "vendor-marker": None,
+        "include-system-site-packages": str(global_packages).lower(),
+    }
+    assert {key: session.creator.pyenv_cfg.content.get(key) for key in expected} == expected
+
+
 @pytest.mark.skipif(not CURRENT.has_venv, reason="requires interpreter with venv")
 def test_venv_fails_not_inline(tmp_path, capsys, mocker):
     if hasattr(os, "geteuid"):
@@ -316,6 +368,28 @@ def test_prompt_set(tmp_path, creator, prompt):
         if creator != "venv":
             assert "prompt" in cfg, list(cfg.content.keys())
             assert cfg["prompt"] == actual_prompt
+
+
+@pytest.mark.parametrize("creator", CURRENT_CREATORS)
+def test_home_path_is_exe_parent(tmp_path, creator):
+    cmd = [str(tmp_path), "--seeder", "app-data", "--without-pip", "--creator", creator]
+
+    result = cli_run(cmd)
+    cfg = PyEnvCfg.from_file(result.creator.pyenv_cfg.path)
+
+    # Cannot assume "home" path is a specific value as path resolution may change
+    # between versions (symlinks, framework paths, etc) but we can check that a
+    # python executable is present from the configured path per PEP 405
+    if sys.platform == "win32":
+        exes = ("python.exe",)
+    else:
+        exes = (
+            "python",
+            f"python{sys.version_info.major}",
+            f"python{sys.version_info.major}.{sys.version_info.minor}",
+        )
+
+    assert any(os.path.exists(os.path.join(cfg["home"], exe)) for exe in exes)
 
 
 @pytest.mark.slow

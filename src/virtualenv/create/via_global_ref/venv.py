@@ -1,5 +1,5 @@
 import logging
-from copy import copy
+from argparse import ArgumentTypeError
 
 from virtualenv.create.via_global_ref.store import handle_store_python
 from virtualenv.discovery.py_info import PythonInfo
@@ -52,6 +52,20 @@ class Venv(ViaGlobalRefApi):
             for exe in creator.executables(self.interpreter):
                 exe.run(creator, self.symlinks)
 
+    @classmethod
+    def validate_dest(cls, raw_value):
+        return cls._check_line_boundaries(super().validate_dest(cls._check_line_boundaries(raw_value)))
+
+    @staticmethod
+    def _check_line_boundaries(value):
+        # stdlib venv writes the destination into pyvenv.cfg without escaping line boundaries.
+        # str.splitlines splits on every line boundary (\n, \r, \v, \f, \x1c, \x1d, \x1e, \x85, \u2028, \u2029),
+        # so joining its parts back differs from the original exactly when the value holds any of them.
+        if "".join(value.splitlines()) != value:
+            msg = f"destination {value!r} must not contain a line boundary as venv cannot record it in pyvenv.cfg"
+            raise ArgumentTypeError(msg)
+        return value
+
     def create_inline(self):
         from venv import EnvBuilder
 
@@ -79,10 +93,7 @@ class Venv(ViaGlobalRefApi):
         return cmd
 
     def set_pyenv_cfg(self):
-        # prefer venv options over ours, but keep our extra
-        venv_content = copy(self.pyenv_cfg.refresh())
         super().set_pyenv_cfg()
-        self.pyenv_cfg.update(venv_content)
 
     def __getattribute__(self, item):
         describe = object.__getattribute__(self, "describe")

@@ -1,10 +1,73 @@
+import ast
 import os
 import sys
+from argparse import Namespace
 from ast import literal_eval
+from pathlib import Path
 from textwrap import dedent
+
+import pytest
 
 from virtualenv.activation import PythonActivator
 from virtualenv.info import IS_WIN
+
+_VALUES = [
+    pytest.param("bin", id="plain"),
+    pytest.param("", id="empty"),
+    pytest.param("a'b\"c", id="quotes"),
+    pytest.param("..\\Lib\\site-packages", id="backslash"),
+    pytest.param("a\nb\\", id="newline-trailing-backslash"),
+    pytest.param("e-$ èрт🚒♞中片-j", id="unicode"),
+]
+
+
+def _fake_creator(major):
+    return Namespace(interpreter=Namespace(version_info=Namespace(major=major)))
+
+
+def _is_ascii(text):
+    return all(ord(char) < 128 for char in text)
+
+
+def _string_constants(tree):
+    if sys.version_info >= (3, 8):
+        return [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    return [node.s for node in ast.walk(tree) if isinstance(node, ast.Str)]
+
+
+@pytest.mark.parametrize("value", _VALUES)
+def test_python_quote_python3_literal(value):
+    quoted = PythonActivator.quote(PythonActivator._repr_unicode(_fake_creator(3), value))
+
+    assert _is_ascii(quoted)
+    assert literal_eval(quoted) == value
+
+
+@pytest.mark.parametrize("value", _VALUES)
+def test_python_quote_python2_literal(value):
+    quoted = PythonActivator.quote(PythonActivator._repr_unicode(_fake_creator(2), value))
+
+    assert _is_ascii(quoted)
+    # a plain string literal on Python 2 is a byte string, which here must hold the UTF-8 encoded value
+    assert literal_eval(f"b{quoted}") == value.encode("utf-8")
+
+
+def test_python_activate_this_does_not_run_code(tmp_path):
+    activator = PythonActivator(Namespace(prompt=None))
+    payload = "bin\"); open('PWNED', 'w'); (\"'); open('PWNED', 'w'); ('\\"
+    replacements = {
+        "__BIN_NAME__": payload,
+        "__LIB_FOLDERS__": f"__BIN_NAME__{payload}",
+        "__DECODE_PATH__": "",
+    }
+
+    text = activator.instantiate_template(replacements, Path("activate_this.py"), _fake_creator(3))
+
+    tree = ast.parse(text)
+    constants = _string_constants(tree)
+    assert payload in constants
+    assert f"__BIN_NAME__{payload}" in constants
+    assert not [node for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id == "open"]
 
 
 def test_python(raise_on_non_source_class, activation_tester):

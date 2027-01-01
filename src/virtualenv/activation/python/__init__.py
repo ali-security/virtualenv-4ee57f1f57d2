@@ -1,5 +1,4 @@
 import os
-import sys
 from collections import OrderedDict
 from pathlib import Path
 
@@ -9,6 +8,12 @@ from ..via_template import ViaTemplateActivator
 class PythonActivator(ViaTemplateActivator):
     def templates(self):
         yield Path("activate_this.py")
+
+    @staticmethod
+    def quote(string):
+        # escape non-ASCII characters too, so the literal holds the same value on Python 2 targets (where
+        # _repr_unicode hands over the UTF-8 bytes of the value) as on Python 3 targets
+        return ascii(string)
 
     def replacements(self, creator, dest_folder):
         replacements = super().replacements(creator, dest_folder)
@@ -26,8 +31,7 @@ class PythonActivator(ViaTemplateActivator):
     def _repr_unicode(creator, value):
         py2 = creator.interpreter.version_info.major == 2
         if py2:  # on Python 2 we need to encode this into explicit utf-8, py3 supports unicode literals
-            start = 2 if sys.version_info[0] == 3 else 1
-            value = repr(value.encode("utf-8"))[start:-1]
+            value = value.encode("utf-8").decode("latin-1")  # one character per byte, quote escapes them as \xNN
         return value
 
 

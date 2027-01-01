@@ -1,4 +1,6 @@
 import os
+import re
+import shlex
 import sys
 from abc import ABCMeta, abstractmethod
 
@@ -14,6 +16,16 @@ class ViaTemplateActivator(Activator, metaclass=ABCMeta):
     @abstractmethod
     def templates(self):
         raise NotImplementedError
+
+    @staticmethod
+    def quote(string):
+        """
+        Quote strings in the activation script.
+
+        :param string: the string to quote
+        :return: quoted string that works in the activation script
+        """
+        return shlex.quote(string)
 
     def generate(self, creator):
         dest_folder = creator.bin_dir
@@ -49,10 +61,13 @@ class ViaTemplateActivator(Activator, metaclass=ABCMeta):
         # read content as binary to avoid platform specific line normalization (\n -> \r\n)
         binary = read_binary(self.__module__, str(template))
         text = binary.decode("utf-8", errors="strict")
-        for key, value in replacements.items():
-            value = self._repr_unicode(creator, value)
-            text = text.replace(key, value)
-        return text
+        substitutions = {key: self.quote(self._repr_unicode(creator, value)) for key, value in replacements.items()}
+        if not substitutions:
+            return text
+        # one pass over the template, so a placeholder name inside an already quoted value (a path component named
+        # __VIRTUAL_NAME__) stays data instead of being rewritten by a later key from inside the finished literal
+        pattern = re.compile("|".join(re.escape(key) for key in sorted(substitutions, key=len, reverse=True)))
+        return pattern.sub(lambda match: substitutions[match.group()], text)
 
     @staticmethod
     def _repr_unicode(creator, value):

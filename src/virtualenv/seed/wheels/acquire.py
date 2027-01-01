@@ -7,8 +7,21 @@ from pathlib import Path
 from subprocess import PIPE, CalledProcessError, Popen
 
 from .bundle import from_bundle
-from .periodic_update import add_wheel_to_update_log
+from .periodic_update import add_wheel_to_update_log, verify_wheel_digest
 from .util import Version, Wheel, discover_wheels
+
+# A private index can legitimately serve a rebuilt wheel under the same distribution, version, and
+# filename PyPI also uses - an internal mirror re-signing or re-packaging a release for policy reasons,
+# for example. Verifying that file against PyPI's own digest would then reject a wheel that came from
+# exactly the source it was configured to come from, not a compromised one. This does not attempt to
+# find every way pip can be pointed elsewhere (a pip.conf file has the same effect and is invisible
+# here), only the common, explicit one, so treat this as a conservative signal rather than proof either
+# way: it exists to avoid false rejections, not to guarantee verification runs whenever it safely could.
+_CUSTOM_INDEX_ENV_VARS = ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_INDEX")
+
+
+def _uses_default_index(env):
+    return not any(env.get(var) for var in _CUSTOM_INDEX_ENV_VARS)
 
 
 def get_wheel(distribution, version, for_py_version, search_dirs, download, app_data, do_periodic_update, env):
@@ -58,6 +71,7 @@ def download_wheel(distribution, version_spec, for_py_version, search_dirs, app_
         str(to_folder),
         to_download,
     ]
+    verify_against_pypi = _uses_default_index(env)
     # pip has no interface in python - must be a new sub-process
     env = pip_wheel_env_run(search_dirs, app_data, env)
     process = Popen(cmd, env=env, stdout=PIPE, stderr=PIPE, universal_newlines=True)
@@ -66,7 +80,11 @@ def download_wheel(distribution, version_spec, for_py_version, search_dirs, app_
         kwargs = {"output": out, "stderr": err}
         raise CalledProcessError(process.returncode, cmd, **kwargs)
     result = _find_downloaded_wheel(distribution, version_spec, for_py_version, to_folder, out)
+    if result is None:
+        raise RuntimeError(f"could not find downloaded wheel for {to_download}")
     logging.debug("downloaded wheel %s", result.name)
+    if verify_against_pypi:
+        verify_wheel_digest(result)
     return result
 
 

@@ -3,6 +3,7 @@ Periodically update bundled versions.
 """
 
 
+import hashlib
 import json
 import logging
 import os
@@ -19,6 +20,8 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 from virtualenv.app_data import AppDataDiskFolder
+from virtualenv.config.convert import BoolType
+from virtualenv.config.env_var import get_env_var
 from virtualenv.util.subprocess import CREATE_NO_WINDOW
 
 from ..wheels.embed import BUNDLE_SUPPORT
@@ -315,10 +318,52 @@ def release_date_for_wheel_path(dest):
     return None
 
 
+def verify_wheel_digest(wheel):
+    """Verify a downloaded wheel's sha256 against the digest PyPI's JSON API reports for that release.
+
+    ``pip download`` trusts whatever index it is configured to use, and nothing else in this module checks the bytes it
+    hands back. A missing PyPI record only means this check cannot run - the wheel may come from a private index PyPI
+    has never heard of - so that case is logged and let through. An actual mismatch means the file on disk is not the
+    release PyPI published under that filename, which is what a compromised index, a stale mirror, or a MITM'd download
+    would produce, so that case is fatal: the wheel must never be cached or seeded into a venv.
+
+    :raises RuntimeError: if PyPI's record for this exact filename exists and the digest does not match.
+
+    """
+    entry = _pypi_release_entry_for_wheel(wheel)
+    if entry is None:
+        logging.debug("could not verify %s against PyPI: no matching release record", wheel.name)
+        return
+    digests = entry.get("digests")
+    expected = digests.get("sha256") if isinstance(digests, dict) else None
+    if not isinstance(expected, str):
+        logging.debug("could not verify %s against PyPI: no sha256 digest published", wheel.name)
+        return
+    actual = hashlib.sha256(wheel.path.read_bytes()).hexdigest()
+    if actual != expected:
+        msg = f"downloaded wheel {wheel.name} has sha256 {actual}, but PyPI reports {expected} for this release"
+        raise RuntimeError(msg)
+
+
+def _pypi_release_entry_for_wheel(wheel):
+    content = _pypi_get_distribution_info_cached(wheel.distribution)
+    releases = content.get("releases") if isinstance(content, dict) else None
+    entries = releases.get(wheel.version) if isinstance(releases, dict) else None
+    if not isinstance(entries, list):
+        return None
+    return next((entry for entry in entries if isinstance(entry, dict) and entry.get("filename") == wheel.name), None)
+
+
 def _request_context():
     yield None
-    # fallback to non verified HTTPS (the information we request is not sensitive, so fallback)
-    yield ssl._create_unverified_context()  # noqa
+    # falling back to an unverified HTTPS context is opt-in only: the response drives which wheel version is considered
+    # up to date and which digest a downloaded wheel is verified against, so it must not be silently downgraded
+    setting = get_env_var("periodic_update_insecure", BoolType(bool, bool), os.environ)
+    if setting and setting[0]:
+        logging.warning(
+            "falling back to unverified HTTPS for PyPI metadata because VIRTUALENV_PERIODIC_UPDATE_INSECURE is enabled",
+        )
+        yield ssl._create_unverified_context()  # noqa
 
 
 _PYPI_CACHE = {}
@@ -409,4 +454,5 @@ __all__ = [
     "dump_datetime",
     "trigger_update",
     "release_date_for_wheel_path",
+    "verify_wheel_digest",
 ]

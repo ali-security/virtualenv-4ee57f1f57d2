@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -27,6 +28,7 @@ from virtualenv.seed.wheels.periodic_update import (
     periodic_update,
     release_date_for_wheel_path,
     trigger_update,
+    verify_wheel_digest,
 )
 from virtualenv.util.subprocess import CREATE_NO_WINDOW
 
@@ -456,7 +458,9 @@ def test_new_version_ne():
     )
 
 
-def test_get_release_unsecure(mocker, caplog):
+def test_get_release_unsecure(mocker, caplog, monkeypatch):
+    monkeypatch.setenv("VIRTUALENV_PERIODIC_UPDATE_INSECURE", "1")
+
     @contextmanager
     def _release(of, context):
         assert of == "https://pypi.org/pypi/pip/json"
@@ -475,6 +479,32 @@ def test_get_release_unsecure(mocker, caplog):
     assert " failed " in caplog.text
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="unset"),
+        pytest.param("0", id="zero"),
+        pytest.param("false", id="false"),
+        pytest.param("no", id="no"),
+        pytest.param("off", id="off"),
+        pytest.param("FALSE", id="uppercase-false"),
+        pytest.param("OFF", id="uppercase-off"),
+        pytest.param("", id="empty"),
+        pytest.param("invalid", id="invalid"),
+    ],
+)
+def test_false_update_option_keeps_certificate_verification(monkeypatch, mocker, value):
+    if value is None:
+        monkeypatch.delenv("VIRTUALENV_PERIODIC_UPDATE_INSECURE", raising=False)
+    else:
+        monkeypatch.setenv("VIRTUALENV_PERIODIC_UPDATE_INSECURE", value)
+    request = mocker.patch(
+        "virtualenv.seed.wheels.periodic_update.urlopen", autospec=True, side_effect=URLError("certificate failure")
+    )
+    assert release_date_for_wheel_path(Path("pip-20.1.whl")) is None
+    assert request.call_args_list == [mocker.call("https://pypi.org/pypi/pip/json", context=None)]
+
+
 def test_get_release_fails(mocker, caplog):
     exc = RuntimeError("oh no")
     url_o = mocker.patch("virtualenv.seed.wheels.periodic_update.urlopen", side_effect=exc)
@@ -484,6 +514,56 @@ def test_get_release_fails(mocker, caplog):
     assert result is None
     assert url_o.call_count == 1
     assert repr(exc) in caplog.text
+
+
+def _pypi_release_response(mocker, filename, digests, version="20.1"):
+    entry = {"filename": filename, "digests": digests}
+    body = json.dumps({"releases": {version: [entry]}})
+    return mocker.patch("virtualenv.seed.wheels.periodic_update.urlopen", return_value=StringIO(body))
+
+
+def test_verify_wheel_digest_matches(tmp_path, mocker):
+    wheel = Wheel(tmp_path / "pip-20.1-py3-none-any.whl")
+    wheel.path.write_bytes(b"content")
+    sha256 = hashlib.sha256(b"content").hexdigest()
+    _pypi_release_response(mocker, wheel.name, {"sha256": sha256})
+
+    verify_wheel_digest(wheel)  # must not raise
+
+
+def test_verify_wheel_digest_mismatch(tmp_path, mocker):
+    wheel = Wheel(tmp_path / "pip-20.1-py3-none-any.whl")
+    wheel.path.write_bytes(b"content")
+    _pypi_release_response(mocker, wheel.name, {"sha256": "0" * 64})
+
+    with pytest.raises(RuntimeError, match=r"has sha256 .* but PyPI reports"):
+        verify_wheel_digest(wheel)
+
+
+@pytest.mark.parametrize(
+    ("filename", "digests", "version"),
+    [
+        pytest.param("setuptools-99.0-py3-none-any.whl", {"sha256": "0" * 64}, "20.1", id="filename_not_in_release"),
+        pytest.param(
+            "pip-20.1-py3-none-any.whl", {"md5": "d41d8cd98f00b204e9800998ecf8427e"}, "20.1", id="no_sha256_digest"
+        ),
+        pytest.param("pip-20.1-py3-none-any.whl", {"sha256": "0" * 64}, "19.0", id="version_not_in_releases"),
+    ],
+)
+def test_verify_wheel_digest_skips_when_unverifiable(tmp_path, mocker, filename, digests, version):
+    wheel = Wheel(tmp_path / "pip-20.1-py3-none-any.whl")
+    wheel.path.write_bytes(b"content")
+    _pypi_release_response(mocker, filename, digests, version)
+
+    verify_wheel_digest(wheel)  # must not raise: nothing to compare against
+
+
+def test_verify_wheel_digest_skips_on_pypi_lookup_failure(tmp_path, mocker):
+    wheel = Wheel(tmp_path / "pip-20.1-py3-none-any.whl")
+    wheel.path.write_bytes(b"content")
+    mocker.patch("virtualenv.seed.wheels.periodic_update.urlopen", side_effect=URLError("offline"))
+
+    verify_wheel_digest(wheel)  # must not raise: a private mirror PyPI never heard of is legitimate
 
 
 def mock_download(mocker, pip_version_remote):
@@ -515,7 +595,7 @@ def test_download_stop_with_embed(tmp_path, mocker, freezer):
     do_update("pip", "3.9", str(wheel.path), str(app_data_outer), [], True)
 
     assert download_wheel.call_count == 3
-    assert url_o.call_count == 2
+    assert url_o.call_count == 1
 
     assert read_dict.call_count == 1
     assert write.call_count == 1
@@ -538,7 +618,7 @@ def test_download_manual_stop_after_one_download(tmp_path, mocker, freezer):
     do_update("pip", "3.9", str(wheel.path), str(app_data_outer), [], False)
 
     assert download_wheel.call_count == 1
-    assert url_o.call_count == 2
+    assert url_o.call_count == 1
     assert read_dict.call_count == 1
     assert write.call_count == 1
 
@@ -561,7 +641,7 @@ def test_download_manual_ignores_pre_release(tmp_path, mocker, freezer):
     do_update("pip", "3.9", str(wheel.path), str(app_data_outer), [], False)
 
     assert download_wheel.call_count == 1
-    assert url_o.call_count == 2
+    assert url_o.call_count == 1
     assert read_dict.call_count == 1
     assert write.call_count == 1
     wrote_json = write.call_args[0][0]

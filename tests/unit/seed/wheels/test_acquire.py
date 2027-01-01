@@ -29,6 +29,7 @@ def test_download_wheel_bad_output(mocker, for_py_version, session_app_data):
     distribution = "setuptools"
     p_open = mocker.MagicMock()
     mocker.patch("virtualenv.seed.wheels.acquire.Popen", return_value=p_open)
+    mocker.patch("virtualenv.seed.wheels.acquire.verify_wheel_digest")
     p_open.communicate.return_value = "", ""
     p_open.returncode = 0
 
@@ -41,6 +42,19 @@ def test_download_wheel_bad_output(mocker, for_py_version, session_app_data):
         distribution, f"=={embed.version}", for_py_version, [], session_app_data, as_path, os.environ
     )
     assert result.path == embed.path
+
+
+def test_download_wheel_not_found_raises(mocker, for_py_version, session_app_data):
+    """download_wheel must raise a clear error rather than crash when no wheel can be identified at all."""
+    p_open = mocker.MagicMock()
+    mocker.patch("virtualenv.seed.wheels.acquire.Popen", return_value=p_open)
+    p_open.communicate.return_value = "", ""
+    p_open.returncode = 0
+    as_path = mocker.MagicMock()
+    as_path.iterdir.return_value = []
+
+    with pytest.raises(RuntimeError, match="could not find downloaded wheel"):
+        download_wheel("setuptools", None, for_py_version, [], session_app_data, as_path, os.environ)
 
 
 def test_download_fails(mocker, for_py_version, session_app_data):
@@ -72,6 +86,51 @@ def test_download_fails(mocker, for_py_version, session_app_data):
         str(as_path),
         "pip==1",
     ] == exc.cmd
+
+
+def _default_index_env():
+    # the test run itself may point pip at a mirror (e.g. PIP_INDEX_URL in CI), drop that to model the default index
+    env = os.environ.copy()
+    for var in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_INDEX"):
+        env.pop(var, None)
+    return env
+
+
+def test_download_wheel_verifies_digest(mocker, for_py_version, session_app_data):
+    """download_wheel must reject a wheel whose bytes do not match PyPI's published digest."""
+    mock_popen = mocker.patch("virtualenv.seed.wheels.acquire.Popen")
+    mock_popen.return_value.communicate.return_value = "Saved a-b-c.whl", ""
+    mock_popen.return_value.returncode = 0
+    mocker.patch("pathlib.Path.absolute", return_value=Path("a-b-c.whl"))
+    verify = mocker.patch(
+        "virtualenv.seed.wheels.acquire.verify_wheel_digest",
+        side_effect=RuntimeError("digest mismatch"),
+    )
+
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        download_wheel("pip", "==1", for_py_version, [], session_app_data, "folder", _default_index_env())
+
+    assert verify.call_count == 1
+
+
+@pytest.mark.parametrize("env_var", ["PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_INDEX"])
+def test_download_wheel_skips_digest_check_for_custom_index(mocker, for_py_version, session_app_data, env_var):
+    """A configured custom index may legitimately serve a same-named wheel PyPI never built."""
+    mock_popen = mocker.patch("virtualenv.seed.wheels.acquire.Popen")
+    mock_popen.return_value.communicate.return_value = "Saved a-b-c.whl", ""
+    mock_popen.return_value.returncode = 0
+    mocker.patch("pathlib.Path.absolute", return_value=Path("a-b-c.whl"))
+    verify = mocker.patch(
+        "virtualenv.seed.wheels.acquire.verify_wheel_digest",
+        side_effect=RuntimeError("would have rejected a legitimate wheel"),
+    )
+    env = _default_index_env()
+    env[env_var] = "https://example.com/simple"
+
+    result = download_wheel("pip", "==1", for_py_version, [], session_app_data, "folder", env)
+
+    assert result.name == "a-b-c.whl"
+    assert verify.call_count == 0
 
 
 @pytest.fixture

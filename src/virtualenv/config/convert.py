@@ -91,6 +91,7 @@ def get_type(action):
 
 
 __all__ = [
+    "BoolType",
     "convert",
     "get_type",
 ]
